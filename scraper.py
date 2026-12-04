@@ -2,7 +2,7 @@
 """
 Twensa Jobs Feed Aggregator
 Fetches verified job listings from official agencies and public REST APIs,
-normalizes fields, deduplicates, and writes data/jobs.json.
+normalizes fields (including company_logo), deduplicates, and writes data/jobs.json.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from bs4 import BeautifulSoup
 
 OUTPUT_PATH = Path("data/jobs.json")
 REQUEST_TIMEOUT = 25
-USER_AGENT = "TwensaJobsBot/1.0 (+https://twensa.net)"
+USER_AGENT = "TwensaJobsBot/1.1 (+https://twensa.net)"
 
 GULF_KEYWORDS = (
     "qatar", "doha", "uae", "united arab emirates", "dubai", "abu dhabi", "sharjah",
@@ -46,6 +46,13 @@ def clean_text(value: Any, max_len: int = 300) -> str:
     if len(text) > max_len:
         text = text[: max_len - 1].rstrip() + "…"
     return text
+
+
+def clean_https_url(value: Any, max_len: int = 495) -> str:
+    url = str(value or "").strip()
+    if not url.startswith("https://"):
+        return ""
+    return url[:max_len]
 
 
 def detect_region(country: str, location: str, title: str = "") -> str:
@@ -104,6 +111,7 @@ def normalize_job(
     external_id: str,
     title: str,
     company: str,
+    company_logo: str = "",
     country: str,
     location: str,
     region: str,
@@ -128,6 +136,7 @@ def normalize_job(
         "trust_tier": trust_tier,  # official_agency | un_ngo | verified_feed
         "title": title,
         "company": clean_text(company, 140) or source_name,
+        "company_logo": clean_https_url(company_logo),
         "country": clean_text(country, 90) or "International",
         "location": clean_text(location, 140) or clean_text(country, 90) or "International",
         "region": region if region in ("tunisia", "gulf", "international") else "international",
@@ -236,7 +245,7 @@ def fetch_jobicy(session: requests.Session) -> list[dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
     url = "https://jobicy.com/api/jobs"
     try:
-        resp = session.get(url, params={"count": 60}, timeout=REQUEST_TIMEOUT)
+        resp = session.get(url, params={"count": 60}, headers={"Accept": "application/json"}, timeout=REQUEST_TIMEOUT)
         resp.raise_for_status()
         payload = resp.json()
     except Exception as exc:
@@ -262,6 +271,7 @@ def fetch_jobicy(session: requests.Session) -> list[dict[str, Any]]:
             external_id=str(raw.get("id", "")),
             title=raw.get("jobTitle", ""),
             company=raw.get("companyName", ""),
+            company_logo=str(raw.get("companyLogo") or ""),
             country=geo,
             location=f"Remote ({geo})",
             region=detect_region(geo, geo),
@@ -346,8 +356,6 @@ def fetch_reliefweb(session: requests.Session) -> list[dict[str, Any]]:
 
 
 def fetch_jooble(session: requests.Session) -> list[dict[str, Any]]:
-    # Optional JSON map in secret JOOBLE_KEYS_JSON, e.g.:
-    # {"tunisia": {"key": "xxx", "location": "Tunisia"}, "qatar": {"key": "yyy", "location": "Qatar"}}
     raw_cfg = os.getenv("JOOBLE_KEYS_JSON", "").strip()
     if not raw_cfg:
         print("[Jooble] Skipped: JOOBLE_KEYS_JSON secret not set.")
@@ -490,7 +498,7 @@ def main() -> None:
 
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "total": len(sorted_jobs),
         "jobs": sorted_jobs,
