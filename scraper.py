@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Twensa Jobs Feed Aggregator
-Fetches verified job listings from official agencies, Tanitjobs (Tunisia),
-and public REST APIs, normalizes fields (including company_logo),
-deduplicates, and writes data/jobs.json.
+Twensa Jobs Feed Aggregator (v2.0)
+- Uses curl_cffi (Chrome TLS/HTTP2 impersonation) with automatic Playwright Chromium fallback
+  for bot-protected sites like Tanitjobs.
+- Parses listing cards directly (2 requests instead of 42) to minimize rate-limit risk.
+- Aggregates Tanitjobs (Tunisia), ATCT (Official), Jobicy (Remote), plus optional ReliefWeb, Jooble, Adzuna.
 """
 
 from __future__ import annotations
@@ -23,13 +24,31 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import requests
 from bs4 import BeautifulSoup
 
+try:
+    from curl_cffi import requests as cffi_requests
+except ImportError:
+    cffi_requests = None
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
+
 OUTPUT_PATH = Path("data/jobs.json")
 REQUEST_TIMEOUT = 25
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
-)
+
+BROWSER_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "fr-TN,fr;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Cache-Control": "no-cache",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-User": "?1",
+}
+
+API_USER_AGENT = "TwensaJobsBot/2.0 (+https://twensa.net)"
 
 GULF_KEYWORDS = (
     "qatar", "doha", "uae", "united arab emirates", "dubai", "abu dhabi", "sharjah",
@@ -80,7 +99,7 @@ def detect_work_mode(text: str, default: str = "onsite") -> str:
     lower = (text or "").lower()
     if "hybrid" in lower or "hybride" in lower:
         return "hybrid"
-    if "remote" in lower or "télétravail" in lower or "teletravail" in lower or "telecommute" in lower or "anywhere" in lower:
+    if any(k in lower for k in ("remote", "télétravail", "teletravail", "telecommute", "anywhere")):
         return "remote"
     return default
 
@@ -145,7 +164,7 @@ def normalize_job(
         "job_hash": make_hash(source_slug, str(external_id), apply_url),
         "source_slug": source_slug,
         "source_name": source_name,
-        "trust_tier": trust_tier,  # official_agency | un_ngo | verified_feed
+        "trust_tier": trust_tier,
         "title": title,
         "company": clean_text(company, 140) or source_name,
         "company_logo": clean_https_url(company_logo),
@@ -163,168 +182,164 @@ def normalize_job(
     }
 
 
-def extract_jsonld_jobposting(soup: BeautifulSoup) -> dict[str, Any] | None:
-    for script in soup.find_all("script", type="application/ld+json"):
-        raw = script.string or script.get_text()
-        if not raw or "JobPosting" not in raw:
-            continue
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
+def fetch_pages_with_curl_cffi(urls: list[str], warmup_url: str = "") -> dict[str, str]:
+    results: dict[str, str] = {}
+    if cffi_requests is None:
+        print("[Tanitjobs] curl_cffi not installed, skipping TLS impersonation layer.", file=sys.stderr)
+        return results
 
-        candidates: list[dict[str, Any]] = []
-        if isinstance(data, dict):
-            if "@graph" in data and isinstance(data["@graph"], list):
-                candidates.extend(x for x in data["@graph"] if isinstance(x, dict))
-            else:
-                candidates.append(data)
-        elif isinstance(data, list):
-            candidates.extend(x for x in data if isinstance(x, dict))
+    try:
+        with cffi_requests.Session(impersonate="chrome") as s:
+            if warmup_url:
+                w = s.get(warmup_url, headers=BROWSER_HEADERS, timeout=REQUEST_TIMEOUT)
+                print(
+                    f"[Tanitjobs] curl_cffi warmup HTTP {w.status_code} "
+                    f"(server={w.headers.get('server', 'unknown')}, cf={w.headers.get('cf-mitigated', 'none')})"
+                )
+                time.sleep(1.2)
 
-        for obj in candidates:
-            obj_type = obj.get("@type")
-            if obj_type == "JobPosting" or (isinstance(obj_type, list) and "JobPosting" in obj_type):
-                return obj
-    return None
+            for url in urls:
+                headers = dict(BROWSER_HEADERS)
+                if warmup_url:
+                    headers["Referer"] = warmup_url
+                r = s.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+                if r.status_code == 200 and len(r.text) > 2000:
+                    results[url] = r.text
+                else:
+                    print(
+                        f"[Tanitjobs] curl_cffi HTTP {r.status_code} on {url} "
+                        f"(server={r.headers.get('server', 'unknown')}, cf={r.headers.get('cf-mitigated', 'none')})",
+                        file=sys.stderr,
+                    )
+                time.sleep(1.0)
+    except Exception as exc:
+        print(f"[Tanitjobs] curl_cffi error: {exc}", file=sys.stderr)
+
+    return results
 
 
-def fetch_tanitjobs(session: requests.Session) -> list[dict[str, Any]]:
+def fetch_pages_with_playwright(urls: list[str], warmup_url: str = "") -> dict[str, str]:
+    results: dict[str, str] = {}
+    if sync_playwright is None:
+        print("[Tanitjobs] playwright not installed, skipping browser fallback.", file=sys.stderr)
+        return results
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                ],
+            )
+            context = browser.new_context(
+                locale="fr-TN",
+                timezone_id="Africa/Tunis",
+                viewport={"width": 1366, "height": 900},
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Safari/537.36"
+                ),
+            )
+            page = context.new_page()
+            page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+
+            if warmup_url:
+                resp = page.goto(warmup_url, wait_until="domcontentloaded", timeout=35000)
+                page.wait_for_timeout(3000)
+                status = resp.status if resp else 0
+                print(f"[Tanitjobs] Playwright warmup HTTP {status}")
+
+            for url in urls:
+                resp = page.goto(url, wait_until="domcontentloaded", timeout=35000)
+                page.wait_for_timeout(3500)
+                status = resp.status if resp else 0
+                html_text = page.content()
+                if status == 200 and "/job/" in html_text:
+                    results[url] = html_text
+                else:
+                    title = clean_text(page.title(), 80)
+                    print(
+                        f"[Tanitjobs] Playwright HTTP {status} on {url} (title='{title}')",
+                        file=sys.stderr,
+                    )
+
+            browser.close()
+    except Exception as exc:
+        print(f"[Tanitjobs] Playwright error: {exc}", file=sys.stderr)
+
+    return results
+
+
+def parse_tanitjobs_listing_html(html_text: str, base_url: str) -> list[dict[str, Any]]:
+    soup = BeautifulSoup(html_text, "html.parser")
     jobs: list[dict[str, Any]] = []
-    list_pages = [
-        "https://www.tanitjobs.com/jobs/",
-        "https://www.tanitjobs.com/jobs/?page=2",
-    ]
-    headers = {
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "fr-TN,fr;q=0.9,en;q=0.8",
-        "Referer": "https://www.tanitjobs.com/",
-    }
-
-    job_links: list[tuple[str, str]] = []
     seen_ids: set[str] = set()
 
-    for page_url in list_pages:
-        try:
-            resp = session.get(page_url, headers=headers, timeout=REQUEST_TIMEOUT)
-            if resp.status_code != 200:
-                print(f"[Tanitjobs] List fetch returned HTTP {resp.status_code} ({page_url})", file=sys.stderr)
-                continue
-        except Exception as exc:
-            print(f"[Tanitjobs] List fetch failed ({page_url}): {exc}", file=sys.stderr)
+    for a in soup.find_all("a", href=True):
+        full_url = urljoin(base_url, a["href"])
+        m = re.search(r"tanitjobs\.com/job/(\d+)/", full_url)
+        if not m:
+            continue
+        job_id = m.group(1)
+        if job_id in seen_ids:
             continue
 
-        soup = BeautifulSoup(resp.text, "html.parser")
-        for a in soup.find_all("a", href=True):
-            full_url = urljoin(page_url, a["href"])
-            m = re.search(r"tanitjobs\.com/job/(\d+)/", full_url)
-            if not m:
-                continue
-            job_id = m.group(1)
-            if job_id in seen_ids:
-                continue
-            seen_ids.add(job_id)
-            clean_url = strip_query(full_url)
-            anchor_text = clean_text(a.get_text(" ", strip=True), 220)
-            job_links.append((job_id, clean_url if clean_url.startswith("https://") else full_url, anchor_text))
-
-        time.sleep(0.8)
-
-    if not job_links:
-        print("[Tanitjobs] No job links discovered on listing pages.", file=sys.stderr)
-        return jobs
-
-    for job_id, detail_url, fallback_title in job_links[:40]:
-        time.sleep(0.8)
-        try:
-            d_resp = session.get(detail_url, headers=headers, timeout=REQUEST_TIMEOUT)
-            if d_resp.status_code != 200:
-                print(f"[Tanitjobs] Detail HTTP {d_resp.status_code}: {detail_url}", file=sys.stderr)
-                continue
-        except Exception as exc:
-            print(f"[Tanitjobs] Detail fetch failed ({detail_url}): {exc}", file=sys.stderr)
+        title = clean_text(a.get_text(" ", strip=True), 220)
+        if not title or len(title) < 4 or title.lower() in ("voir plus", "postuler", "détails"):
             continue
 
-        d_soup = BeautifulSoup(d_resp.text, "html.parser")
-        page_text = d_soup.get_text(" ", strip=True)
-        if "offre clôturée" in page_text.lower():
-            continue
+        seen_ids.add(job_id)
+        detail_url = strip_query(full_url)
 
-        jp = extract_jsonld_jobposting(d_soup)
-        if jp:
-            title = clean_text(jp.get("title") or fallback_title, 220)
+        card = a.find_parent("article") or a.find_parent("div", class_=re.compile(r"listing|job|card|media", re.I))
+        company = ""
+        location = "Tunisie"
+        contract = ""
+        published = ""
+        excerpt = ""
+        logo = ""
 
-            org = jp.get("hiringOrganization")
-            company = ""
-            logo = ""
-            if isinstance(org, dict):
-                company = clean_text(org.get("name"), 140)
-                raw_logo = org.get("logo")
-                if isinstance(raw_logo, dict):
-                    logo = str(raw_logo.get("url") or "")
-                elif isinstance(raw_logo, str):
-                    logo = raw_logo
-            elif isinstance(org, str):
-                company = clean_text(org, 140)
+        if card is not None:
+            img = card.find("img", src=True)
+            if img:
+                src = urljoin(base_url, img.get("data-src") or img["src"])
+                if src.startswith("https://") and not any(x in src.lower() for x in ("placeholder", "default", "logo-tanit")):
+                    logo = src
 
-            loc_parts: list[str] = []
-            raw_loc = jp.get("jobLocation")
-            loc_obj = raw_loc[0] if isinstance(raw_loc, list) and raw_loc else raw_loc
-            if isinstance(loc_obj, dict):
-                addr = loc_obj.get("address")
-                if isinstance(addr, dict):
-                    for key in ("addressLocality", "addressRegion"):
-                        val = clean_text(addr.get(key), 60)
-                        if val and val not in loc_parts:
-                            loc_parts.append(val)
-            location = ", ".join(loc_parts) if loc_parts else "Tunisie"
+            comp_el = card.select_one(".listing-item-company, .company, [class*='company']")
+            if comp_el:
+                company = clean_text(comp_el.get_text(" ", strip=True), 140)
 
-            emp_type = jp.get("employmentType")
-            if isinstance(emp_type, list):
-                contract = ", ".join(clean_text(x, 30) for x in emp_type if x)
-            else:
-                contract = clean_text(emp_type, 60)
+            loc_el = card.select_one(".listing-item-location, .location, [class*='location']")
+            if loc_el:
+                location = clean_text(loc_el.get_text(" ", strip=True), 140)
 
-            industry = jp.get("industry") or jp.get("occupationalCategory") or ""
-            if isinstance(industry, list):
-                category = clean_text(industry[0], 90) if industry else ""
-            else:
-                category = clean_text(industry, 90)
+            date_el = card.select_one(".listing-item-date, time, [class*='date']")
+            if date_el:
+                date_txt = clean_text(date_el.get_text(" ", strip=True), 30)
+                dm = re.search(r"\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2}", date_txt)
+                if dm:
+                    published = dm.group(0)
 
-            salary = ""
-            base_sal = jp.get("baseSalary")
-            if isinstance(base_sal, dict):
-                currency = clean_text(base_sal.get("currency"), 10)
-                val_obj = base_sal.get("value")
-                if isinstance(val_obj, dict):
-                    smin = val_obj.get("minValue")
-                    smax = val_obj.get("maxValue")
-                    sval = val_obj.get("value")
-                    if smin and smax:
-                        salary = f"{smin} - {smax} {currency}".strip()
-                    elif sval:
-                        salary = f"{sval} {currency}".strip()
+            desc_el = card.select_one(".listing-item-desc, .description, p")
+            if desc_el:
+                excerpt = clean_text(desc_el.get_text(" ", strip=True), 320)
 
-            desc = clean_text(jp.get("description"), 320)
-            loc_type = str(jp.get("jobLocationType") or "")
-            work_mode = detect_work_mode(f"{loc_type} {title} {contract} {desc}", "onsite")
-            published = str(jp.get("datePosted") or "")
-            expires = str(jp.get("validThrough") or "") or None
-        else:
-            h1 = d_soup.find("h1")
-            title = clean_text(h1.get_text(" ", strip=True), 220) if h1 else fallback_title
-            company = "Entreprise en Tunisie"
-            logo = ""
-            location = "Tunisie"
-            contract = ""
-            category = ""
-            salary = ""
-            meta_desc = d_soup.find("meta", attrs={"name": "description"})
-            desc = clean_text(meta_desc["content"], 320) if meta_desc and meta_desc.get("content") else ""
-            work_mode = detect_work_mode(f"{title} {desc}", "onsite")
-            published = ""
-            expires = None
+            card_text = clean_text(card.get_text(" ", strip=True), 600)
+            for ctype in ("CDI", "CDD", "SIVP", "Stage", "Freelance", "Temps plein", "Temps partiel"):
+                if re.search(rf"\b{re.escape(ctype)}\b", card_text, re.I):
+                    contract = ctype
+                    break
+            if not published:
+                dm = re.search(r"\b(\d{2}/\d{2}/\d{4})\b", card_text)
+                if dm:
+                    published = dm.group(1)
 
+        work_mode = detect_work_mode(f"{title} {location} {contract} {excerpt}", "onsite")
         item = normalize_job(
             source_slug="tanitjobs",
             source_name="Tanitjobs",
@@ -334,19 +349,43 @@ def fetch_tanitjobs(session: requests.Session) -> list[dict[str, Any]]:
             company=company or "Entreprise en Tunisie",
             company_logo=logo,
             country="Tunisia",
-            location=location,
+            location=location or "Tunisie",
             region="tunisia",
             work_mode=work_mode,
             contract_type=contract,
-            category=category,
-            salary=salary,
-            excerpt=desc,
+            category="",
+            salary="",
+            excerpt=excerpt or f"Offre d'emploi en Tunisie publiée sur Tanitjobs ({location or 'Tunisie'}).",
             apply_url=detail_url,
             published_at=published,
-            expires_at=expires,
+            expires_at=None,
         )
         if item:
             jobs.append(item)
+
+    return jobs
+
+
+def fetch_tanitjobs() -> list[dict[str, Any]]:
+    warmup_url = "https://www.tanitjobs.com/"
+    list_urls = [
+        "https://www.tanitjobs.com/jobs/",
+        "https://www.tanitjobs.com/jobs/?page=2",
+    ]
+
+    pages = fetch_pages_with_curl_cffi(list_urls, warmup_url=warmup_url)
+
+    if not pages:
+        print("[Tanitjobs] Falling back to Playwright headless Chromium...")
+        pages = fetch_pages_with_playwright(list_urls, warmup_url=warmup_url)
+
+    if not pages:
+        print("[Tanitjobs] Blocked on all layers (likely datacenter IP block on GitHub runner).", file=sys.stderr)
+        return []
+
+    jobs: list[dict[str, Any]] = []
+    for url, html_text in pages.items():
+        jobs.extend(parse_tanitjobs_listing_html(html_text, url))
 
     print(f"[Tanitjobs] Collected {len(jobs)} Tunisia jobs.")
     return jobs
@@ -508,10 +547,7 @@ def fetch_reliefweb(session: requests.Session) -> list[dict[str, Any]]:
                 "country.name", "source.name", "type.name", "career_categories.name", "body"
             ]
         },
-        "filter": {
-            "field": "status",
-            "value": "open"
-        }
+        "filter": {"field": "status", "value": "open"},
     }
 
     try:
@@ -630,12 +666,7 @@ def fetch_adzuna(session: requests.Session) -> list[dict[str, Any]]:
             resp = session.get(
                 url,
                 headers={"Accept": "application/json"},
-                params={
-                    "app_id": app_id,
-                    "app_key": app_key,
-                    "results_per_page": 25,
-                    "sort_by": "date",
-                },
+                params={"app_id": app_id, "app_key": app_key, "results_per_page": 25, "sort_by": "date"},
                 timeout=REQUEST_TIMEOUT,
             )
             resp.raise_for_status()
@@ -679,10 +710,10 @@ def fetch_adzuna(session: requests.Session) -> list[dict[str, Any]]:
 
 def main() -> None:
     session = requests.Session()
-    session.headers.update({"User-Agent": USER_AGENT})
+    session.headers.update({"User-Agent": API_USER_AGENT})
 
     all_jobs: list[dict[str, Any]] = []
-    all_jobs.extend(fetch_tanitjobs(session))
+    all_jobs.extend(fetch_tanitjobs())
     all_jobs.extend(fetch_atct(session))
     all_jobs.extend(fetch_jobicy(session))
     all_jobs.extend(fetch_reliefweb(session))
