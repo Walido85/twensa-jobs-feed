@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
-Twensa Jobs Feed Aggregator (v2.0)
-- Uses curl_cffi (Chrome TLS/HTTP2 impersonation) with automatic Playwright Chromium fallback
-  for bot-protected sites like Tanitjobs.
-- Parses listing cards directly (2 requests instead of 42) to minimize rate-limit risk.
-- Aggregates Tanitjobs (Tunisia), ATCT (Official), Jobicy (Remote), plus optional ReliefWeb, Jooble, Adzuna.
+Twensa Jobs Feed Aggregator (v2.1)
+Tunisia sources:
+  1. TunisieTravail (WordPress REST API + RSS fallback — zero keys required)
+  2. Keejob (curl_cffi Chrome TLS impersonation — zero keys required)
+  3. Tanitjobs (SCRAPERAPI_KEY / PROXY_URL bypass + curl_cffi + Playwright fallback)
+Gulf & International sources:
+  4. ATCT (Official Tunisian Technical Cooperation Agency)
+  5. Jobicy (Verified Remote JSON API)
+  6. ReliefWeb, Jooble, Adzuna (Optional via GitHub Secrets)
 """
 
 from __future__ import annotations
@@ -16,10 +20,11 @@ import os
 import re
 import sys
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -48,7 +53,7 @@ BROWSER_HEADERS = {
     "Sec-Fetch-User": "?1",
 }
 
-API_USER_AGENT = "TwensaJobsBot/2.0 (+https://twensa.net)"
+API_USER_AGENT = "TwensaJobsBot/2.1 (+https://twensa.net)"
 
 GULF_KEYWORDS = (
     "qatar", "doha", "uae", "united arab emirates", "dubai", "abu dhabi", "sharjah",
@@ -59,7 +64,14 @@ GULF_KEYWORDS = (
 TUNISIA_KEYWORDS = (
     "tunisia", "tunisie", "tunis", "sfax", "sousse", "monastir", "nabeul",
     "bizerte", "gabes", "gabès", "ariana", "ben arous", "manouba", "kram",
-    "lac 1", "lac 2", "berges du lac", "grombalia", "soukra", "charguia"
+    "lac 1", "lac 2", "berges du lac", "grombalia", "soukra", "charguia",
+    "kairouan", "gafsa", "tozeur", "mahdia", "medenine", "djerba", "hammamet"
+)
+
+TUNISIA_CITIES = (
+    "Tunis", "Ariana", "Ben Arous", "Manouba", "Sfax", "Sousse", "Monastir",
+    "Nabeul", "Bizerte", "Gabès", "Kairouan", "Gafsa", "Mahdia", "Médenine",
+    "Djerba", "Hammamet", "Les Berges du Lac", "La Soukra", "Charguia", "Centre Urbain Nord"
 )
 
 
@@ -104,6 +116,21 @@ def detect_work_mode(text: str, default: str = "onsite") -> str:
     return default
 
 
+def detect_tunisia_city(text: str) -> str:
+    lower = (text or "").lower()
+    for city in TUNISIA_CITIES:
+        if city.lower() in lower:
+            return f"{city}, Tunisie" if "tunisie" not in city.lower() else city
+    return "Tunisie"
+
+
+def detect_contract(text: str) -> str:
+    for ctype in ("CDI", "CDD", "SIVP", "CIVP", "Stage", "Freelance", "Temps plein", "Temps partiel"):
+        if re.search(rf"\b{re.escape(ctype)}\b", text or "", re.I):
+            return ctype
+    return ""
+
+
 def parse_iso_date(raw: str | None) -> str:
     if not raw:
         return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -117,6 +144,7 @@ def parse_iso_date(raw: str | None) -> str:
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%d",
         "%d/%m/%Y",
+        "%a, %d %b %Y %H:%M:%S %z",
     )
     for fmt in formats:
         try:
@@ -182,22 +210,42 @@ def normalize_job(
     }
 
 
-def fetch_pages_with_curl_cffi(urls: list[str], warmup_url: str = "") -> dict[str, str]:
+def fetch_via_scraperapi(urls: list[str], tag: str) -> dict[str, str]:
+    api_key = os.getenv("SCRAPERAPI_KEY", "").strip()
+    if not api_key:
+        return {}
+    results: dict[str, str] = {}
+    for url in urls:
+        try:
+            proxy_url = "https://api.scraperapi.com/?" + urlencode({
+                "api_key": api_key,
+                "url": url,
+            })
+            r = requests.get(proxy_url, timeout=60)
+            if r.status_code == 200 and len(r.text) > 2000:
+                results[url] = r.text
+                print(f"[{tag}] ScraperAPI HTTP 200 on {url}")
+            else:
+                print(f"[{tag}] ScraperAPI HTTP {r.status_code} on {url}", file=sys.stderr)
+        except Exception as exc:
+            print(f"[{tag}] ScraperAPI error on {url}: {exc}", file=sys.stderr)
+    return results
+
+
+def fetch_via_curl_cffi(urls: list[str], tag: str, warmup_url: str = "") -> dict[str, str]:
     results: dict[str, str] = {}
     if cffi_requests is None:
-        print("[Tanitjobs] curl_cffi not installed, skipping TLS impersonation layer.", file=sys.stderr)
         return results
 
+    proxy_url = os.getenv("PROXY_URL", "").strip()
+    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+
     try:
-        with cffi_requests.Session(impersonate="chrome") as s:
+        with cffi_requests.Session(impersonate="chrome", proxies=proxies) as s:
             if warmup_url:
                 w = s.get(warmup_url, headers=BROWSER_HEADERS, timeout=REQUEST_TIMEOUT)
-                print(
-                    f"[Tanitjobs] curl_cffi warmup HTTP {w.status_code} "
-                    f"(server={w.headers.get('server', 'unknown')}, cf={w.headers.get('cf-mitigated', 'none')})"
-                )
-                time.sleep(1.2)
-
+                print(f"[{tag}] curl_cffi warmup HTTP {w.status_code}")
+                time.sleep(1.0)
             for url in urls:
                 headers = dict(BROWSER_HEADERS)
                 if warmup_url:
@@ -207,33 +255,37 @@ def fetch_pages_with_curl_cffi(urls: list[str], warmup_url: str = "") -> dict[st
                     results[url] = r.text
                 else:
                     print(
-                        f"[Tanitjobs] curl_cffi HTTP {r.status_code} on {url} "
-                        f"(server={r.headers.get('server', 'unknown')}, cf={r.headers.get('cf-mitigated', 'none')})",
+                        f"[{tag}] curl_cffi HTTP {r.status_code} on {url} "
+                        f"(server={r.headers.get('server', 'unknown')})",
                         file=sys.stderr,
                     )
-                time.sleep(1.0)
+                time.sleep(0.8)
     except Exception as exc:
-        print(f"[Tanitjobs] curl_cffi error: {exc}", file=sys.stderr)
+        print(f"[{tag}] curl_cffi error: {exc}", file=sys.stderr)
 
     return results
 
 
-def fetch_pages_with_playwright(urls: list[str], warmup_url: str = "") -> dict[str, str]:
+def fetch_via_playwright(urls: list[str], tag: str, warmup_url: str = "") -> dict[str, str]:
     results: dict[str, str] = {}
     if sync_playwright is None:
-        print("[Tanitjobs] playwright not installed, skipping browser fallback.", file=sys.stderr)
         return results
+
+    proxy_url = os.getenv("PROXY_URL", "").strip()
+    launch_kwargs: dict[str, Any] = {
+        "headless": True,
+        "args": [
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+        ],
+    }
+    if proxy_url:
+        launch_kwargs["proxy"] = {"server": proxy_url}
 
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                ],
-            )
+            browser = p.chromium.launch(**launch_kwargs)
             context = browser.new_context(
                 locale="fr-TN",
                 timezone_id="Africa/Tunis",
@@ -248,28 +300,21 @@ def fetch_pages_with_playwright(urls: list[str], warmup_url: str = "") -> dict[s
             page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
 
             if warmup_url:
-                resp = page.goto(warmup_url, wait_until="domcontentloaded", timeout=35000)
-                page.wait_for_timeout(3000)
-                status = resp.status if resp else 0
-                print(f"[Tanitjobs] Playwright warmup HTTP {status}")
+                page.goto(warmup_url, wait_until="domcontentloaded", timeout=35000)
+                page.wait_for_timeout(2500)
 
             for url in urls:
                 resp = page.goto(url, wait_until="domcontentloaded", timeout=35000)
-                page.wait_for_timeout(3500)
+                page.wait_for_timeout(3000)
                 status = resp.status if resp else 0
                 html_text = page.content()
-                if status == 200 and "/job/" in html_text:
+                if status == 200 and len(html_text) > 2000 and "Attention Required!" not in html_text:
                     results[url] = html_text
                 else:
-                    title = clean_text(page.title(), 80)
-                    print(
-                        f"[Tanitjobs] Playwright HTTP {status} on {url} (title='{title}')",
-                        file=sys.stderr,
-                    )
-
+                    print(f"[{tag}] Playwright HTTP {status} on {url} (title='{clean_text(page.title(), 60)}')", file=sys.stderr)
             browser.close()
     except Exception as exc:
-        print(f"[Tanitjobs] Playwright error: {exc}", file=sys.stderr)
+        print(f"[{tag}] Playwright error: {exc}", file=sys.stderr)
 
     return results
 
@@ -309,37 +354,27 @@ def parse_tanitjobs_listing_html(html_text: str, base_url: str) -> list[dict[str
                 src = urljoin(base_url, img.get("data-src") or img["src"])
                 if src.startswith("https://") and not any(x in src.lower() for x in ("placeholder", "default", "logo-tanit")):
                     logo = src
-
             comp_el = card.select_one(".listing-item-company, .company, [class*='company']")
             if comp_el:
                 company = clean_text(comp_el.get_text(" ", strip=True), 140)
-
             loc_el = card.select_one(".listing-item-location, .location, [class*='location']")
             if loc_el:
                 location = clean_text(loc_el.get_text(" ", strip=True), 140)
-
             date_el = card.select_one(".listing-item-date, time, [class*='date']")
             if date_el:
-                date_txt = clean_text(date_el.get_text(" ", strip=True), 30)
-                dm = re.search(r"\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2}", date_txt)
+                dm = re.search(r"\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2}", clean_text(date_el.get_text(" ", strip=True), 30))
                 if dm:
                     published = dm.group(0)
-
             desc_el = card.select_one(".listing-item-desc, .description, p")
             if desc_el:
                 excerpt = clean_text(desc_el.get_text(" ", strip=True), 320)
-
             card_text = clean_text(card.get_text(" ", strip=True), 600)
-            for ctype in ("CDI", "CDD", "SIVP", "Stage", "Freelance", "Temps plein", "Temps partiel"):
-                if re.search(rf"\b{re.escape(ctype)}\b", card_text, re.I):
-                    contract = ctype
-                    break
+            contract = detect_contract(card_text)
             if not published:
                 dm = re.search(r"\b(\d{2}/\d{2}/\d{4})\b", card_text)
                 if dm:
                     published = dm.group(1)
 
-        work_mode = detect_work_mode(f"{title} {location} {contract} {excerpt}", "onsite")
         item = normalize_job(
             source_slug="tanitjobs",
             source_name="Tanitjobs",
@@ -351,7 +386,7 @@ def parse_tanitjobs_listing_html(html_text: str, base_url: str) -> list[dict[str
             country="Tunisia",
             location=location or "Tunisie",
             region="tunisia",
-            work_mode=work_mode,
+            work_mode=detect_work_mode(f"{title} {location} {contract} {excerpt}", "onsite"),
             contract_type=contract,
             category="",
             salary="",
@@ -373,14 +408,17 @@ def fetch_tanitjobs() -> list[dict[str, Any]]:
         "https://www.tanitjobs.com/jobs/?page=2",
     ]
 
-    pages = fetch_pages_with_curl_cffi(list_urls, warmup_url=warmup_url)
+    # Layer 1: ScraperAPI (if SCRAPERAPI_KEY secret is set — bypasses Cloudflare IP block)
+    pages = fetch_via_scraperapi(list_urls, "Tanitjobs")
+    # Layer 2: curl_cffi Chrome TLS (uses PROXY_URL secret if set)
+    if not pages:
+        pages = fetch_via_curl_cffi(list_urls, "Tanitjobs", warmup_url=warmup_url)
+    # Layer 3: Playwright Chromium fallback
+    if not pages:
+        pages = fetch_via_playwright(list_urls, "Tanitjobs", warmup_url=warmup_url)
 
     if not pages:
-        print("[Tanitjobs] Falling back to Playwright headless Chromium...")
-        pages = fetch_pages_with_playwright(list_urls, warmup_url=warmup_url)
-
-    if not pages:
-        print("[Tanitjobs] Blocked on all layers (likely datacenter IP block on GitHub runner).", file=sys.stderr)
+        print("[Tanitjobs] Skipped: Cloudflare blocked runner IP (add free SCRAPERAPI_KEY or PROXY_URL secret to unlock).", file=sys.stderr)
         return []
 
     jobs: list[dict[str, Any]] = []
@@ -388,6 +426,190 @@ def fetch_tanitjobs() -> list[dict[str, Any]]:
         jobs.extend(parse_tanitjobs_listing_html(html_text, url))
 
     print(f"[Tanitjobs] Collected {len(jobs)} Tunisia jobs.")
+    return jobs
+
+
+def split_company_title(raw_title: str) -> tuple[str, str]:
+    m = re.match(r"^(.+?)\s+(?:recrute|is hiring|cherche|recherche)\s+(.+)$", raw_title, re.I)
+    if m:
+        return clean_text(m.group(1), 140), clean_text(m.group(2), 220)
+    return "Entreprise en Tunisie", clean_text(raw_title, 220)
+
+
+def fetch_tunisietravail(session: requests.Session) -> list[dict[str, Any]]:
+    """Fetch verified Tunisia listings from TunisieTravail WordPress REST API (with RSS fallback)."""
+    jobs: list[dict[str, Any]] = []
+    wp_api_url = "https://www.tunisietravail.net/wp-json/wp/v2/posts"
+
+    try:
+        resp = session.get(
+            wp_api_url,
+            params={"per_page": 35, "_embed": "1"},
+            headers={"Accept": "application/json"},
+            timeout=REQUEST_TIMEOUT,
+        )
+        if resp.status_code == 200:
+            posts = resp.json()
+            if isinstance(posts, list):
+                for post in posts:
+                    raw_title = clean_text((post.get("title") or {}).get("rendered"), 220)
+                    link = str(post.get("link") or "").strip()
+                    if not raw_title or not link:
+                        continue
+                    company, role_title = split_company_title(raw_title)
+                    excerpt = clean_text((post.get("excerpt") or {}).get("rendered"), 320)
+                    content_text = clean_text((post.get("content") or {}).get("rendered"), 800)
+                    combined = f"{raw_title} {excerpt} {content_text}"
+
+                    logo = ""
+                    embedded = post.get("_embedded") or {}
+                    media_list = embedded.get("wp:featuredmedia") or []
+                    if isinstance(media_list, list) and media_list and isinstance(media_list[0], dict):
+                        logo = str(media_list[0].get("source_url") or "")
+
+                    location = detect_tunisia_city(combined)
+                    item = normalize_job(
+                        source_slug="tunisietravail",
+                        source_name="TunisieTravail",
+                        trust_tier="verified_feed",
+                        external_id=str(post.get("id", "")),
+                        title=role_title,
+                        company=company,
+                        company_logo=logo,
+                        country="Tunisia",
+                        location=location,
+                        region="tunisia",
+                        work_mode=detect_work_mode(combined, "onsite"),
+                        contract_type=detect_contract(combined),
+                        category="",
+                        salary="",
+                        excerpt=excerpt or content_text[:300],
+                        apply_url=link,
+                        published_at=str(post.get("date_gmt") or post.get("date") or ""),
+                        expires_at=None,
+                    )
+                    if item:
+                        jobs.append(item)
+
+                print(f"[TunisieTravail] Collected {len(jobs)} Tunisia jobs via WP REST API.")
+                return jobs
+        else:
+            print(f"[TunisieTravail] WP REST API returned HTTP {resp.status_code}, trying RSS...", file=sys.stderr)
+    except Exception as exc:
+        print(f"[TunisieTravail] WP REST API error ({exc}), trying RSS...", file=sys.stderr)
+
+    try:
+        r = session.get("https://www.tunisietravail.net/feed/", timeout=REQUEST_TIMEOUT)
+        if r.status_code == 200:
+            root = ET.fromstring(r.content)
+            for item_el in root.findall(".//item")[:35]:
+                raw_title = clean_text(item_el.findtext("title"), 220)
+                link = (item_el.findtext("link") or "").strip()
+                desc = clean_text(item_el.findtext("description"), 320)
+                pub = (item_el.findtext("pubDate") or "").strip()
+                company, role_title = split_company_title(raw_title)
+                combined = f"{raw_title} {desc}"
+                item = normalize_job(
+                    source_slug="tunisietravail",
+                    source_name="TunisieTravail",
+                    trust_tier="verified_feed",
+                    external_id=link,
+                    title=role_title,
+                    company=company,
+                    country="Tunisia",
+                    location=detect_tunisia_city(combined),
+                    region="tunisia",
+                    work_mode=detect_work_mode(combined, "onsite"),
+                    contract_type=detect_contract(combined),
+                    category="",
+                    salary="",
+                    excerpt=desc,
+                    apply_url=link,
+                    published_at=pub,
+                    expires_at=None,
+                )
+                if item:
+                    jobs.append(item)
+            print(f"[TunisieTravail] Collected {len(jobs)} Tunisia jobs via RSS.")
+    except Exception as exc:
+        print(f"[TunisieTravail] RSS fallback failed: {exc}", file=sys.stderr)
+
+    return jobs
+
+
+def fetch_keejob() -> list[dict[str, Any]]:
+    """Fetch Tunisia listings from Keejob using curl_cffi Chrome TLS impersonation."""
+    list_urls = ["https://www.keejob.com/offres-emploi/"]
+    pages = fetch_via_curl_cffi(list_urls, "Keejob", warmup_url="https://www.keejob.com/")
+    if not pages:
+        return []
+
+    jobs: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for base_url, html_text in pages.items():
+        soup = BeautifulSoup(html_text, "html.parser")
+        for a in soup.find_all("a", href=True):
+            full_url = urljoin(base_url, a["href"])
+            m = re.search(r"keejob\.com/offres-emploi/(\d+)/", full_url)
+            if not m:
+                continue
+            job_id = m.group(1)
+            if job_id in seen_ids:
+                continue
+            title = clean_text(a.get_text(" ", strip=True), 220)
+            if not title or len(title) < 4:
+                continue
+            seen_ids.add(job_id)
+
+            card = a.find_parent("article") or a.find_parent("div", class_=re.compile(r"block_white|job|offer|card", re.I))
+            company = "Entreprise en Tunisie"
+            location = "Tunisie"
+            logo = ""
+            excerpt = ""
+            contract = ""
+            published = ""
+
+            if card is not None:
+                img = card.find("img", src=True)
+                if img:
+                    src = urljoin(base_url, img.get("data-src") or img["src"])
+                    if src.startswith("https://") and "default" not in src.lower():
+                        logo = src
+                card_text = clean_text(card.get_text(" ", strip=True), 600)
+                location = detect_tunisia_city(card_text)
+                contract = detect_contract(card_text)
+                dm = re.search(r"\b(\d{2}/\d{2}/\d{4})\b", card_text)
+                if dm:
+                    published = dm.group(1)
+                p_el = card.find("p")
+                if p_el:
+                    excerpt = clean_text(p_el.get_text(" ", strip=True), 320)
+
+            item = normalize_job(
+                source_slug="keejob",
+                source_name="Keejob",
+                trust_tier="verified_feed",
+                external_id=job_id,
+                title=title,
+                company=company,
+                company_logo=logo,
+                country="Tunisia",
+                location=location,
+                region="tunisia",
+                work_mode=detect_work_mode(f"{title} {excerpt}", "onsite"),
+                contract_type=contract,
+                category="",
+                salary="",
+                excerpt=excerpt or f"Offre d'emploi en Tunisie publiée sur Keejob ({location}).",
+                apply_url=strip_query(full_url),
+                published_at=published,
+                expires_at=None,
+            )
+            if item:
+                jobs.append(item)
+
+    print(f"[Keejob] Collected {len(jobs)} Tunisia jobs.")
     return jobs
 
 
@@ -713,6 +935,8 @@ def main() -> None:
     session.headers.update({"User-Agent": API_USER_AGENT})
 
     all_jobs: list[dict[str, Any]] = []
+    all_jobs.extend(fetch_tunisietravail(session))
+    all_jobs.extend(fetch_keejob())
     all_jobs.extend(fetch_tanitjobs())
     all_jobs.extend(fetch_atct(session))
     all_jobs.extend(fetch_jobicy(session))
