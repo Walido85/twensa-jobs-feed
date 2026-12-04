@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 Twensa Jobs Feed Aggregator
-Fetches verified job listings from official agencies and public REST APIs,
-normalizes fields (including company_logo), deduplicates, and writes data/jobs.json.
+Fetches verified job listings from official agencies, Tanitjobs (Tunisia),
+and public REST APIs, normalizes fields (including company_logo),
+deduplicates, and writes data/jobs.json.
 """
 
 from __future__ import annotations
@@ -13,17 +14,22 @@ import json
 import os
 import re
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
 from bs4 import BeautifulSoup
 
 OUTPUT_PATH = Path("data/jobs.json")
 REQUEST_TIMEOUT = 25
-USER_AGENT = "TwensaJobsBot/1.1 (+https://twensa.net)"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
 
 GULF_KEYWORDS = (
     "qatar", "doha", "uae", "united arab emirates", "dubai", "abu dhabi", "sharjah",
@@ -33,7 +39,8 @@ GULF_KEYWORDS = (
 
 TUNISIA_KEYWORDS = (
     "tunisia", "tunisie", "tunis", "sfax", "sousse", "monastir", "nabeul",
-    "bizerte", "gabes", "gabès", "ariana", "ben arous", "manouba"
+    "bizerte", "gabes", "gabès", "ariana", "ben arous", "manouba", "kram",
+    "lac 1", "lac 2", "berges du lac", "grombalia", "soukra", "charguia"
 )
 
 
@@ -55,6 +62,11 @@ def clean_https_url(value: Any, max_len: int = 495) -> str:
     return url[:max_len]
 
 
+def strip_query(url: str) -> str:
+    parts = urlsplit(url)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/") + "/", "", ""))
+
+
 def detect_region(country: str, location: str, title: str = "") -> str:
     haystack = f"{country} {location} {title}".lower()
     if any(k in haystack for k in TUNISIA_KEYWORDS):
@@ -68,7 +80,7 @@ def detect_work_mode(text: str, default: str = "onsite") -> str:
     lower = (text or "").lower()
     if "hybrid" in lower or "hybride" in lower:
         return "hybrid"
-    if "remote" in lower or "télétravail" in lower or "anywhere" in lower:
+    if "remote" in lower or "télétravail" in lower or "teletravail" in lower or "telecommute" in lower or "anywhere" in lower:
         return "remote"
     return default
 
@@ -149,6 +161,195 @@ def normalize_job(
         "published_at": parse_iso_date(published_at),
         "expires_at": parse_iso_date(expires_at) if expires_at else None,
     }
+
+
+def extract_jsonld_jobposting(soup: BeautifulSoup) -> dict[str, Any] | None:
+    for script in soup.find_all("script", type="application/ld+json"):
+        raw = script.string or script.get_text()
+        if not raw or "JobPosting" not in raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+
+        candidates: list[dict[str, Any]] = []
+        if isinstance(data, dict):
+            if "@graph" in data and isinstance(data["@graph"], list):
+                candidates.extend(x for x in data["@graph"] if isinstance(x, dict))
+            else:
+                candidates.append(data)
+        elif isinstance(data, list):
+            candidates.extend(x for x in data if isinstance(x, dict))
+
+        for obj in candidates:
+            obj_type = obj.get("@type")
+            if obj_type == "JobPosting" or (isinstance(obj_type, list) and "JobPosting" in obj_type):
+                return obj
+    return None
+
+
+def fetch_tanitjobs(session: requests.Session) -> list[dict[str, Any]]:
+    jobs: list[dict[str, Any]] = []
+    list_pages = [
+        "https://www.tanitjobs.com/jobs/",
+        "https://www.tanitjobs.com/jobs/?page=2",
+    ]
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "fr-TN,fr;q=0.9,en;q=0.8",
+        "Referer": "https://www.tanitjobs.com/",
+    }
+
+    job_links: list[tuple[str, str]] = []
+    seen_ids: set[str] = set()
+
+    for page_url in list_pages:
+        try:
+            resp = session.get(page_url, headers=headers, timeout=REQUEST_TIMEOUT)
+            if resp.status_code != 200:
+                print(f"[Tanitjobs] List fetch returned HTTP {resp.status_code} ({page_url})", file=sys.stderr)
+                continue
+        except Exception as exc:
+            print(f"[Tanitjobs] List fetch failed ({page_url}): {exc}", file=sys.stderr)
+            continue
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        for a in soup.find_all("a", href=True):
+            full_url = urljoin(page_url, a["href"])
+            m = re.search(r"tanitjobs\.com/job/(\d+)/", full_url)
+            if not m:
+                continue
+            job_id = m.group(1)
+            if job_id in seen_ids:
+                continue
+            seen_ids.add(job_id)
+            clean_url = strip_query(full_url)
+            anchor_text = clean_text(a.get_text(" ", strip=True), 220)
+            job_links.append((job_id, clean_url if clean_url.startswith("https://") else full_url, anchor_text))
+
+        time.sleep(0.8)
+
+    if not job_links:
+        print("[Tanitjobs] No job links discovered on listing pages.", file=sys.stderr)
+        return jobs
+
+    for job_id, detail_url, fallback_title in job_links[:40]:
+        time.sleep(0.8)
+        try:
+            d_resp = session.get(detail_url, headers=headers, timeout=REQUEST_TIMEOUT)
+            if d_resp.status_code != 200:
+                print(f"[Tanitjobs] Detail HTTP {d_resp.status_code}: {detail_url}", file=sys.stderr)
+                continue
+        except Exception as exc:
+            print(f"[Tanitjobs] Detail fetch failed ({detail_url}): {exc}", file=sys.stderr)
+            continue
+
+        d_soup = BeautifulSoup(d_resp.text, "html.parser")
+        page_text = d_soup.get_text(" ", strip=True)
+        if "offre clôturée" in page_text.lower():
+            continue
+
+        jp = extract_jsonld_jobposting(d_soup)
+        if jp:
+            title = clean_text(jp.get("title") or fallback_title, 220)
+
+            org = jp.get("hiringOrganization")
+            company = ""
+            logo = ""
+            if isinstance(org, dict):
+                company = clean_text(org.get("name"), 140)
+                raw_logo = org.get("logo")
+                if isinstance(raw_logo, dict):
+                    logo = str(raw_logo.get("url") or "")
+                elif isinstance(raw_logo, str):
+                    logo = raw_logo
+            elif isinstance(org, str):
+                company = clean_text(org, 140)
+
+            loc_parts: list[str] = []
+            raw_loc = jp.get("jobLocation")
+            loc_obj = raw_loc[0] if isinstance(raw_loc, list) and raw_loc else raw_loc
+            if isinstance(loc_obj, dict):
+                addr = loc_obj.get("address")
+                if isinstance(addr, dict):
+                    for key in ("addressLocality", "addressRegion"):
+                        val = clean_text(addr.get(key), 60)
+                        if val and val not in loc_parts:
+                            loc_parts.append(val)
+            location = ", ".join(loc_parts) if loc_parts else "Tunisie"
+
+            emp_type = jp.get("employmentType")
+            if isinstance(emp_type, list):
+                contract = ", ".join(clean_text(x, 30) for x in emp_type if x)
+            else:
+                contract = clean_text(emp_type, 60)
+
+            industry = jp.get("industry") or jp.get("occupationalCategory") or ""
+            if isinstance(industry, list):
+                category = clean_text(industry[0], 90) if industry else ""
+            else:
+                category = clean_text(industry, 90)
+
+            salary = ""
+            base_sal = jp.get("baseSalary")
+            if isinstance(base_sal, dict):
+                currency = clean_text(base_sal.get("currency"), 10)
+                val_obj = base_sal.get("value")
+                if isinstance(val_obj, dict):
+                    smin = val_obj.get("minValue")
+                    smax = val_obj.get("maxValue")
+                    sval = val_obj.get("value")
+                    if smin and smax:
+                        salary = f"{smin} - {smax} {currency}".strip()
+                    elif sval:
+                        salary = f"{sval} {currency}".strip()
+
+            desc = clean_text(jp.get("description"), 320)
+            loc_type = str(jp.get("jobLocationType") or "")
+            work_mode = detect_work_mode(f"{loc_type} {title} {contract} {desc}", "onsite")
+            published = str(jp.get("datePosted") or "")
+            expires = str(jp.get("validThrough") or "") or None
+        else:
+            h1 = d_soup.find("h1")
+            title = clean_text(h1.get_text(" ", strip=True), 220) if h1 else fallback_title
+            company = "Entreprise en Tunisie"
+            logo = ""
+            location = "Tunisie"
+            contract = ""
+            category = ""
+            salary = ""
+            meta_desc = d_soup.find("meta", attrs={"name": "description"})
+            desc = clean_text(meta_desc["content"], 320) if meta_desc and meta_desc.get("content") else ""
+            work_mode = detect_work_mode(f"{title} {desc}", "onsite")
+            published = ""
+            expires = None
+
+        item = normalize_job(
+            source_slug="tanitjobs",
+            source_name="Tanitjobs",
+            trust_tier="verified_feed",
+            external_id=job_id,
+            title=title,
+            company=company or "Entreprise en Tunisie",
+            company_logo=logo,
+            country="Tunisia",
+            location=location,
+            region="tunisia",
+            work_mode=work_mode,
+            contract_type=contract,
+            category=category,
+            salary=salary,
+            excerpt=desc,
+            apply_url=detail_url,
+            published_at=published,
+            expires_at=expires,
+        )
+        if item:
+            jobs.append(item)
+
+    print(f"[Tanitjobs] Collected {len(jobs)} Tunisia jobs.")
+    return jobs
 
 
 def fetch_atct(session: requests.Session) -> list[dict[str, Any]]:
@@ -481,6 +682,7 @@ def main() -> None:
     session.headers.update({"User-Agent": USER_AGENT})
 
     all_jobs: list[dict[str, Any]] = []
+    all_jobs.extend(fetch_tanitjobs(session))
     all_jobs.extend(fetch_atct(session))
     all_jobs.extend(fetch_jobicy(session))
     all_jobs.extend(fetch_reliefweb(session))
