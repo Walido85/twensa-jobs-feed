@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Twensa Jobs Feed Aggregator (v2.1)
+Twensa Jobs Feed Aggregator (v2.2)
 Tunisia sources:
   1. TunisieTravail (WordPress REST API + RSS fallback — zero keys required)
-  2. Keejob (curl_cffi Chrome TLS impersonation — zero keys required)
+  2. Keejob (curl_cffi Chrome TLS — fetches detail pages for real company name & job description)
   3. Tanitjobs (SCRAPERAPI_KEY / PROXY_URL bypass + curl_cffi + Playwright fallback)
 Gulf & International sources:
-  4. ATCT (Official Tunisian Technical Cooperation Agency)
+  4. ATCT (Official Tunisian Technical Cooperation Agency — multi-paragraph description)
   5. Jobicy (Verified Remote JSON API)
   6. ReliefWeb, Jooble, Adzuna (Optional via GitHub Secrets)
 """
@@ -53,7 +53,7 @@ BROWSER_HEADERS = {
     "Sec-Fetch-User": "?1",
 }
 
-API_USER_AGENT = "TwensaJobsBot/2.1 (+https://twensa.net)"
+API_USER_AGENT = "TwensaJobsBot/2.2 (+https://twensa.net)"
 
 GULF_KEYWORDS = (
     "qatar", "doha", "uae", "united arab emirates", "dubai", "abu dhabi", "sharjah",
@@ -75,14 +75,14 @@ TUNISIA_CITIES = (
 )
 
 
-def clean_text(value: Any, max_len: int = 300) -> str:
+def clean_text(value: Any, max_len: int = 340) -> str:
     if not value:
         return ""
     text = html.unescape(str(value))
     text = re.sub(r"<[^>]+>", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) > max_len:
-        text = text[: max_len - 1].rstrip() + "…"
+        text = text[: max_len - 1].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
     return text
 
 
@@ -162,6 +162,32 @@ def make_hash(source_slug: str, external_id: str, apply_url: str) -> str:
     return hashlib.sha256(seed).hexdigest()
 
 
+def extract_jsonld_jobposting(soup: BeautifulSoup) -> dict[str, Any] | None:
+    for script in soup.find_all("script", type="application/ld+json"):
+        raw = script.string or script.get_text()
+        if not raw or "JobPosting" not in raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+
+        candidates: list[dict[str, Any]] = []
+        if isinstance(data, dict):
+            if "@graph" in data and isinstance(data["@graph"], list):
+                candidates.extend(x for x in data["@graph"] if isinstance(x, dict))
+            else:
+                candidates.append(data)
+        elif isinstance(data, list):
+            candidates.extend(x for x in data if isinstance(x, dict))
+
+        for obj in candidates:
+            obj_type = obj.get("@type")
+            if obj_type == "JobPosting" or (isinstance(obj_type, list) and "JobPosting" in obj_type):
+                return obj
+    return None
+
+
 def normalize_job(
     *,
     source_slug: str,
@@ -203,7 +229,7 @@ def normalize_job(
         "contract_type": clean_text(contract_type, 60),
         "category": clean_text(category, 90),
         "salary": clean_text(salary, 100),
-        "excerpt": clean_text(excerpt, 320),
+        "excerpt": clean_text(excerpt, 340),
         "apply_url": apply_url,
         "published_at": parse_iso_date(published_at),
         "expires_at": parse_iso_date(expires_at) if expires_at else None,
@@ -367,7 +393,7 @@ def parse_tanitjobs_listing_html(html_text: str, base_url: str) -> list[dict[str
                     published = dm.group(0)
             desc_el = card.select_one(".listing-item-desc, .description, p")
             if desc_el:
-                excerpt = clean_text(desc_el.get_text(" ", strip=True), 320)
+                excerpt = clean_text(desc_el.get_text(" ", strip=True), 340)
             card_text = clean_text(card.get_text(" ", strip=True), 600)
             contract = detect_contract(card_text)
             if not published:
@@ -408,12 +434,9 @@ def fetch_tanitjobs() -> list[dict[str, Any]]:
         "https://www.tanitjobs.com/jobs/?page=2",
     ]
 
-    # Layer 1: ScraperAPI (if SCRAPERAPI_KEY secret is set — bypasses Cloudflare IP block)
     pages = fetch_via_scraperapi(list_urls, "Tanitjobs")
-    # Layer 2: curl_cffi Chrome TLS (uses PROXY_URL secret if set)
     if not pages:
         pages = fetch_via_curl_cffi(list_urls, "Tanitjobs", warmup_url=warmup_url)
-    # Layer 3: Playwright Chromium fallback
     if not pages:
         pages = fetch_via_playwright(list_urls, "Tanitjobs", warmup_url=warmup_url)
 
@@ -457,8 +480,9 @@ def fetch_tunisietravail(session: requests.Session) -> list[dict[str, Any]]:
                     if not raw_title or not link:
                         continue
                     company, role_title = split_company_title(raw_title)
-                    excerpt = clean_text((post.get("excerpt") or {}).get("rendered"), 320)
-                    content_text = clean_text((post.get("content") or {}).get("rendered"), 800)
+                    raw_excerpt = clean_text((post.get("excerpt") or {}).get("rendered"), 340)
+                    content_text = clean_text((post.get("content") or {}).get("rendered"), 900)
+                    excerpt = content_text[:340] if len(raw_excerpt) < 90 and len(content_text) > len(raw_excerpt) else raw_excerpt
                     combined = f"{raw_title} {excerpt} {content_text}"
 
                     logo = ""
@@ -483,7 +507,7 @@ def fetch_tunisietravail(session: requests.Session) -> list[dict[str, Any]]:
                         contract_type=detect_contract(combined),
                         category="",
                         salary="",
-                        excerpt=excerpt or content_text[:300],
+                        excerpt=excerpt or content_text,
                         apply_url=link,
                         published_at=str(post.get("date_gmt") or post.get("date") or ""),
                         expires_at=None,
@@ -505,7 +529,7 @@ def fetch_tunisietravail(session: requests.Session) -> list[dict[str, Any]]:
             for item_el in root.findall(".//item")[:35]:
                 raw_title = clean_text(item_el.findtext("title"), 220)
                 link = (item_el.findtext("link") or "").strip()
-                desc = clean_text(item_el.findtext("description"), 320)
+                desc = clean_text(item_el.findtext("description"), 340)
                 pub = (item_el.findtext("pubDate") or "").strip()
                 company, role_title = split_company_title(raw_title)
                 combined = f"{raw_title} {desc}"
@@ -537,79 +561,228 @@ def fetch_tunisietravail(session: requests.Session) -> list[dict[str, Any]]:
     return jobs
 
 
+def parse_keejob_detail_html(html_text: str, fallback_company: str, fallback_location: str) -> dict[str, Any]:
+    """Extract real company name, full description, contract, salary, and dates from a Keejob detail page."""
+    soup = BeautifulSoup(html_text, "html.parser")
+    data: dict[str, Any] = {
+        "company": fallback_company,
+        "location": fallback_location,
+        "contract": "",
+        "salary": "",
+        "excerpt": "",
+        "published": "",
+        "expires": None,
+        "logo": "",
+        "work_mode": "onsite",
+    }
+
+    jp = extract_jsonld_jobposting(soup)
+    if jp:
+        org = jp.get("hiringOrganization")
+        if isinstance(org, dict):
+            name = clean_text(org.get("name"), 140)
+            if name:
+                data["company"] = name
+            raw_logo = org.get("logo")
+            if isinstance(raw_logo, dict):
+                data["logo"] = str(raw_logo.get("url") or "")
+            elif isinstance(raw_logo, str):
+                data["logo"] = raw_logo
+        elif isinstance(org, str) and org.strip():
+            data["company"] = clean_text(org, 140)
+
+        desc = clean_text(jp.get("description"), 340)
+        if len(desc) >= 40:
+            data["excerpt"] = desc
+
+        emp_type = jp.get("employmentType")
+        if isinstance(emp_type, list):
+            data["contract"] = ", ".join(clean_text(x, 30) for x in emp_type if x)
+        elif emp_type:
+            data["contract"] = clean_text(emp_type, 60)
+
+        loc = jp.get("jobLocation")
+        loc_obj = loc[0] if isinstance(loc, list) and loc else loc
+        if isinstance(loc_obj, dict):
+            addr = loc_obj.get("address")
+            if isinstance(addr, dict):
+                parts = [clean_text(addr.get(k), 60) for k in ("addressLocality", "addressRegion") if addr.get(k)]
+                if parts:
+                    data["location"] = ", ".join(dict.fromkeys(parts))
+
+        if jp.get("datePosted"):
+            data["published"] = str(jp.get("datePosted"))
+        if jp.get("validThrough"):
+            data["expires"] = str(jp.get("validThrough"))
+
+        loc_type = str(jp.get("jobLocationType") or "")
+        data["work_mode"] = detect_work_mode(f"{loc_type} {data['excerpt']} {data['contract']}", "onsite")
+
+    if not data["company"] or data["company"] == "Entreprise en Tunisie":
+        comp_link = soup.select_one("a[href*='/offres-emploi/companies/'], .company-name, h2.company, .employer-name")
+        if comp_link:
+            cname = clean_text(comp_link.get_text(" ", strip=True), 140)
+            if cname and len(cname) >= 2:
+                data["company"] = cname
+
+    if len(data["excerpt"]) < 50:
+        desc_container = soup.select_one(
+            ".block_a.span12, .job-description, #job-description, [itemprop='description'], article .description"
+        )
+        if desc_container:
+            txt = clean_text(desc_container.get_text(" ", strip=True), 340)
+            if len(txt) >= 40:
+                data["excerpt"] = txt
+
+    if len(data["excerpt"]) < 50:
+        good_paras: list[str] = []
+        for el in soup.select("main p, article p, .block_white p, .content p, section p"):
+            ptxt = clean_text(el.get_text(" ", strip=True), 340)
+            low = ptxt.lower()
+            if len(ptxt) < 45:
+                continue
+            if any(skip in low for skip in ("cookies", "newsletter", "inscrivez-vous", "tous droits réservés", "keejob")):
+                continue
+            if ptxt == data["company"]:
+                continue
+            good_paras.append(ptxt)
+            if len(" ".join(good_paras)) >= 260:
+                break
+        if good_paras:
+            data["excerpt"] = clean_text(" ".join(good_paras), 340)
+
+    if len(data["excerpt"]) < 40:
+        meta_desc = soup.find("meta", attrs={"name": "description"})
+        if meta_desc and meta_desc.get("content"):
+            data["excerpt"] = clean_text(meta_desc["content"], 340)
+
+    return data
+
+
 def fetch_keejob() -> list[dict[str, Any]]:
-    """Fetch Tunisia listings from Keejob using curl_cffi Chrome TLS impersonation."""
-    list_urls = ["https://www.keejob.com/offres-emploi/"]
-    pages = fetch_via_curl_cffi(list_urls, "Keejob", warmup_url="https://www.keejob.com/")
-    if not pages:
+    """Fetch Tunisia listings + detail descriptions from Keejob using curl_cffi Chrome TLS."""
+    if cffi_requests is None:
         return []
+
+    proxy_url = os.getenv("PROXY_URL", "").strip()
+    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    list_url = "https://www.keejob.com/offres-emploi/"
 
     jobs: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
-    for base_url, html_text in pages.items():
-        soup = BeautifulSoup(html_text, "html.parser")
-        for a in soup.find_all("a", href=True):
-            full_url = urljoin(base_url, a["href"])
-            m = re.search(r"keejob\.com/offres-emploi/(\d+)/", full_url)
-            if not m:
-                continue
-            job_id = m.group(1)
-            if job_id in seen_ids:
-                continue
-            title = clean_text(a.get_text(" ", strip=True), 220)
-            if not title or len(title) < 4:
-                continue
-            seen_ids.add(job_id)
+    try:
+        with cffi_requests.Session(impersonate="chrome", proxies=proxies) as s:
+            w = s.get("https://www.keejob.com/", headers=BROWSER_HEADERS, timeout=REQUEST_TIMEOUT)
+            print(f"[Keejob] curl_cffi warmup HTTP {w.status_code}")
+            time.sleep(0.8)
 
-            card = a.find_parent("article") or a.find_parent("div", class_=re.compile(r"block_white|job|offer|card", re.I))
-            company = "Entreprise en Tunisie"
-            location = "Tunisie"
-            logo = ""
-            excerpt = ""
-            contract = ""
-            published = ""
+            headers = dict(BROWSER_HEADERS)
+            headers["Referer"] = "https://www.keejob.com/"
+            resp = s.get(list_url, headers=headers, timeout=REQUEST_TIMEOUT)
+            if resp.status_code != 200 or len(resp.text) < 2000:
+                print(f"[Keejob] List HTTP {resp.status_code}", file=sys.stderr)
+                return []
 
-            if card is not None:
-                img = card.find("img", src=True)
-                if img:
-                    src = urljoin(base_url, img.get("data-src") or img["src"])
-                    if src.startswith("https://") and "default" not in src.lower():
-                        logo = src
-                card_text = clean_text(card.get_text(" ", strip=True), 600)
-                location = detect_tunisia_city(card_text)
-                contract = detect_contract(card_text)
-                dm = re.search(r"\b(\d{2}/\d{2}/\d{4})\b", card_text)
-                if dm:
-                    published = dm.group(1)
-                p_el = card.find("p")
-                if p_el:
-                    excerpt = clean_text(p_el.get_text(" ", strip=True), 320)
+            soup = BeautifulSoup(resp.text, "html.parser")
+            candidates: list[dict[str, str]] = []
 
-            item = normalize_job(
-                source_slug="keejob",
-                source_name="Keejob",
-                trust_tier="verified_feed",
-                external_id=job_id,
-                title=title,
-                company=company,
-                company_logo=logo,
-                country="Tunisia",
-                location=location,
-                region="tunisia",
-                work_mode=detect_work_mode(f"{title} {excerpt}", "onsite"),
-                contract_type=contract,
-                category="",
-                salary="",
-                excerpt=excerpt or f"Offre d'emploi en Tunisie publiée sur Keejob ({location}).",
-                apply_url=strip_query(full_url),
-                published_at=published,
-                expires_at=None,
-            )
-            if item:
-                jobs.append(item)
+            for a in soup.find_all("a", href=True):
+                full_url = urljoin(list_url, a["href"])
+                m = re.search(r"keejob\.com/offres-emploi/(\d+)/", full_url)
+                if not m:
+                    continue
+                job_id = m.group(1)
+                if job_id in seen_ids:
+                    continue
+                title = clean_text(a.get_text(" ", strip=True), 220)
+                if not title or len(title) < 4:
+                    continue
+                seen_ids.add(job_id)
 
-    print(f"[Keejob] Collected {len(jobs)} Tunisia jobs.")
+                card = a.find_parent("article") or a.find_parent("div", class_=re.compile(r"block_white|job|offer|card", re.I))
+                card_company = "Entreprise en Tunisie"
+                card_location = "Tunisie"
+                card_logo = ""
+                card_contract = ""
+                card_published = ""
+
+                if card is not None:
+                    img = card.find("img", src=True)
+                    if img:
+                        src = urljoin(list_url, img.get("data-src") or img["src"])
+                        if src.startswith("https://") and "default" not in src.lower():
+                            card_logo = src
+                    comp_el = card.select_one("a[href*='/companies/'], .company, p")
+                    if comp_el:
+                        ctext = clean_text(comp_el.get_text(" ", strip=True), 140)
+                        if ctext and len(ctext) <= 80 and ctext.lower() != title.lower():
+                            card_company = ctext
+                    card_text = clean_text(card.get_text(" ", strip=True), 600)
+                    card_location = detect_tunisia_city(card_text)
+                    card_contract = detect_contract(card_text)
+                    dm = re.search(r"\b(\d{2}/\d{2}/\d{4})\b", card_text)
+                    if dm:
+                        card_published = dm.group(1)
+
+                candidates.append({
+                    "job_id": job_id,
+                    "title": title,
+                    "url": strip_query(full_url),
+                    "company": card_company,
+                    "location": card_location,
+                    "logo": card_logo,
+                    "contract": card_contract,
+                    "published": card_published,
+                })
+
+            for cand in candidates[:25]:
+                time.sleep(0.45)
+                detail_data: dict[str, Any] = {}
+                try:
+                    d_headers = dict(BROWSER_HEADERS)
+                    d_headers["Referer"] = list_url
+                    d_resp = s.get(cand["url"], headers=d_headers, timeout=REQUEST_TIMEOUT)
+                    if d_resp.status_code == 200 and len(d_resp.text) > 1500:
+                        detail_data = parse_keejob_detail_html(d_resp.text, cand["company"], cand["location"])
+                except Exception as exc:
+                    print(f"[Keejob] Detail error ({cand['url']}): {exc}", file=sys.stderr)
+
+                company = detail_data.get("company") or cand["company"]
+                location = detail_data.get("location") or cand["location"]
+                contract = detail_data.get("contract") or cand["contract"]
+                logo = detail_data.get("logo") or cand["logo"]
+                excerpt = detail_data.get("excerpt") or f"Poste de {cand['title']} chez {company} ({location})."
+                published = detail_data.get("published") or cand["published"]
+                expires = detail_data.get("expires")
+                work_mode = detail_data.get("work_mode") or detect_work_mode(f"{cand['title']} {excerpt}", "onsite")
+
+                item = normalize_job(
+                    source_slug="keejob",
+                    source_name="Keejob",
+                    trust_tier="verified_feed",
+                    external_id=cand["job_id"],
+                    title=cand["title"],
+                    company=company,
+                    company_logo=logo,
+                    country="Tunisia",
+                    location=location,
+                    region="tunisia",
+                    work_mode=work_mode,
+                    contract_type=contract,
+                    category="",
+                    salary=detail_data.get("salary", ""),
+                    excerpt=excerpt,
+                    apply_url=cand["url"],
+                    published_at=published,
+                    expires_at=expires,
+                )
+                if item:
+                    jobs.append(item)
+    except Exception as exc:
+        print(f"[Keejob] Error: {exc}", file=sys.stderr)
+
+    print(f"[Keejob] Collected {len(jobs)} Tunisia jobs with descriptions.")
     return jobs
 
 
@@ -668,12 +841,13 @@ def fetch_atct(session: requests.Session) -> list[dict[str, Any]]:
                             country = kw.title()
                             break
 
-                paragraphs = [
-                    clean_text(p.get_text(" ", strip=True), 320)
-                    for p in d_soup.select("main p, article p, .entry-content p")
-                    if len(p.get_text(strip=True)) > 35
+                blocks = [
+                    clean_text(el.get_text(" ", strip=True), 240)
+                    for el in d_soup.select("main p, main li, article p, article li, .entry-content p, .entry-content li")
+                    if len(el.get_text(strip=True)) > 25
                 ]
-                excerpt = paragraphs[0] if paragraphs else f"Offre officielle publiée par l'ATCT ({country or 'International'})."
+                joined = clean_text(" ".join(blocks[:4]), 340) if blocks else ""
+                excerpt = joined or f"Offre officielle publiée par l'ATCT ({country or 'International'})."
 
                 region = detect_region(country, city, title)
                 item = normalize_job(
