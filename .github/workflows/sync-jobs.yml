@@ -1,0 +1,42 @@
+name: Sync Verified Jobs Feed
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-feed:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run jobs aggregator
+        env:
+          RELIEFWEB_APPNAME: ${{ secrets.RELIEFWEB_APPNAME }}
+          JOOBLE_KEYS_JSON: ${{ secrets.JOOBLE_KEYS_JSON }}
+          ADZUNA_APP_ID: ${{ secrets.ADZUNA_APP_ID }}
+          ADZUNA_APP_KEY: ${{ secrets.ADZUNA_APP_KEY }}
+          ADZUNA_COUNTRIES: ${{ secrets.ADZUNA_COUNTRIES }}
+        run: python scraper.py
+
+      - name: Commit updated feed
+        run: |
+          git config user.name "twensa-jobs-bot"
+          git config user.email "bot@twensa.net"
+          git add data/jobs.json
+          git diff --staged --quiet || git commit -m "chore: update verified jobs feed"
+          git push
